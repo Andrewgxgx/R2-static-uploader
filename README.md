@@ -1,7 +1,8 @@
 # R2-static-uploader
 I got tired of trying to find a simple yet effective UI just for a catbox style drag and drop and copy link service to host. So I made my own!
 
-It is a vibecoded application, which can be deployed on any serverless service, vercel is recommended but I tried it on coolify and it works!
+It is a vibecoded application, which can be deployed on any serverless service, vercel is recommended but I tried it on coolify and it works! Btw I just needed like a quick UI for sharing memes, got tired of using catbox.moe and their unreliable service. I will probably make a better app later this year but uhhh i lowk need this right now - 9th May 
+
 
 # Quick Setup
 
