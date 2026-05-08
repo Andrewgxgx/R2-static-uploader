@@ -75,4 +75,5 @@ pnpm-debug.log*
 ]
 ```
 
-7. deploy and start enjoying ur new service
+7. deploy and start enjoying ur new service 
+PS ADD UR DOMAIN
