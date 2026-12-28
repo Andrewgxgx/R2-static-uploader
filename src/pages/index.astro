@@ -83,6 +83,26 @@ if (Astro.request.method === "POST") {
         return new Response(JSON.stringify({ uploadUrl: url }));
       }
 
+      if (action === "multipart-sign-parts") {
+        const { uploadId, key, partNumbers } = data;
+        if (!Array.isArray(partNumbers) || partNumbers.length === 0) {
+          return new Response(JSON.stringify({ error: "Invalid partNumbers" }), { status: 400 });
+        }
+        const urls = await Promise.all(
+          partNumbers.map(async (partNumber) => {
+            const command = new UploadPartCommand({
+              Bucket: bucket,
+              Key: key,
+              UploadId: uploadId,
+              PartNumber: partNumber,
+            });
+            const url = await getSignedUrl(s3, command, { expiresIn: 3600 });
+            return { partNumber, url };
+          })
+        );
+        return new Response(JSON.stringify({ urls }));
+      }
+
       if (action === "multipart-complete") {
         const { uploadId, key, parts } = data;
         const command = new CompleteMultipartUploadCommand({
@@ -343,7 +363,10 @@ if (Astro.request.method === "POST") {
 			}
 
 			const MULTIPART_THRESHOLD = 100 * 1024 * 1024; // 100 MB
-			const PART_SIZE = 64 * 1024 * 1024; // 64 MB
+			const PART_SIZE = 64 * 1024 * 1024; // 64 MB (tuned for high-bandwidth / 1 Gbps links)
+			const UPLOAD_CONCURRENCY = 6; // Parallel part uploads
+			const SIGN_BATCH_SIZE = 100;
+			const MAX_PART_RETRIES = 3;
 
 			function uploadWithProgress(url, body, contentType, onProgress) {
 				return new Promise((resolve, reject) => {
@@ -427,7 +450,7 @@ if (Astro.request.method === "POST") {
 				
 				try {
 					if (file.size >= MULTIPART_THRESHOLD) {
-						// MULTIPART UPLOAD (supports files > 5 GB)
+						// MULTIPART UPLOAD (parallel chunks, supports files > 5 GB & 1 Gbps links)
 						const init = await postJson({
 							action: 'multipart-init',
 							fileName: file.name,
@@ -437,35 +460,100 @@ if (Astro.request.method === "POST") {
 						multipartCtx = { uploadId: init.uploadId, key: init.key };
 
 						const totalParts = Math.ceil(file.size / PART_SIZE);
-						const parts = [];
-						let uploadedBytes = 0;
+						const allPartNumbers = Array.from({ length: totalParts }, (_, i) => i + 1);
 
-						for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+						// Batch-sign all part URLs up front to eliminate per-part round-trips
+						status.innerText = `Preparing ${totalParts} chunks...`;
+						const urlMap = new Map();
+						for (let i = 0; i < allPartNumbers.length; i += SIGN_BATCH_SIZE) {
+							const batch = allPartNumbers.slice(i, i + SIGN_BATCH_SIZE);
+							const { urls } = await postJson({
+								action: 'multipart-sign-parts',
+								uploadId: init.uploadId,
+								key: init.key,
+								partNumbers: batch
+							});
+							for (const item of urls) {
+								urlMap.set(item.partNumber, item.url);
+							}
+						}
+
+						const parts = [];
+						const partLoaded = new Array(totalParts).fill(0);
+						let completedParts = 0;
+						let nextIndex = 0;
+						const startTime = performance.now();
+						let lastStatusUpdate = 0;
+
+						const refreshUI = (force = false) => {
+							const totalLoaded = partLoaded.reduce((sum, n) => sum + n, 0);
+							updateProgressUI(totalLoaded, file.size);
+
+							const now = performance.now();
+							if (force || now - lastStatusUpdate > 250) {
+								lastStatusUpdate = now;
+								const elapsedSec = Math.max(0.001, (now - startTime) / 1000);
+								const speed = formatBytes(totalLoaded / elapsedSec);
+								status.innerText = `Uploading ${completedParts}/${totalParts} parts (${UPLOAD_CONCURRENCY}x) • ${speed}/s`;
+							}
+						};
+
+						const uploadPartWithRetry = async (partNumber) => {
 							const start = (partNumber - 1) * PART_SIZE;
 							const end = Math.min(start + PART_SIZE, file.size);
 							const chunk = file.slice(start, end);
+							const uploadUrl = urlMap.get(partNumber);
 
-							status.innerText = `Uploading part ${partNumber} of ${totalParts}...`;
-							const { uploadUrl } = await postJson({
-								action: 'multipart-sign-part',
-								uploadId: init.uploadId,
-								key: init.key,
-								partNumber
-							});
+							let lastErr;
+							for (let attempt = 1; attempt <= MAX_PART_RETRIES; attempt++) {
+								try {
+									partLoaded[partNumber - 1] = 0;
+									const xhr = await uploadWithProgress(uploadUrl, chunk, null, (loaded) => {
+										partLoaded[partNumber - 1] = loaded;
+										refreshUI(false);
+									});
 
-							const xhr = await uploadWithProgress(uploadUrl, chunk, null, (loaded) => {
-								updateProgressUI(uploadedBytes + loaded, file.size);
-							});
+									const eTag = xhr.getResponseHeader('ETag');
+									if (!eTag) {
+										throw new Error('Missing ETag header from R2 (check bucket CORS exposeHeaders)');
+									}
 
-							const eTag = xhr.getResponseHeader('ETag');
-							if (!eTag) {
-								throw new Error('Missing ETag header from R2 (check bucket CORS exposeHeaders)');
+									partLoaded[partNumber - 1] = chunk.size;
+									completedParts++;
+									refreshUI(true);
+									return { PartNumber: partNumber, ETag: eTag };
+								} catch (err) {
+									lastErr = err;
+									partLoaded[partNumber - 1] = 0;
+									if (attempt < MAX_PART_RETRIES) {
+										await new Promise((r) => setTimeout(r, 1000 * attempt));
+									}
+								}
 							}
+							throw new Error(`Part ${partNumber} failed after ${MAX_PART_RETRIES} attempts: ${lastErr.message}`);
+						};
 
-							parts.push({ PartNumber: partNumber, ETag: eTag });
-							uploadedBytes += chunk.size;
-							updateProgressUI(uploadedBytes, file.size);
-						}
+						const workerCount = Math.min(UPLOAD_CONCURRENCY, totalParts);
+						let workerError = null;
+						const workers = Array.from({ length: workerCount }, async () => {
+							while (!workerError) {
+								const idx = nextIndex++;
+								if (idx >= totalParts) break;
+								try {
+									const part = await uploadPartWithRetry(allPartNumbers[idx]);
+									parts.push(part);
+								} catch (err) {
+									workerError = err;
+									break;
+								}
+							}
+						});
+
+						await Promise.all(workers);
+						if (workerError) throw workerError;
+
+						// S3/R2 requires parts sorted ascending by PartNumber
+						parts.sort((a, b) => a.PartNumber - b.PartNumber);
 
 						status.innerText = "Finalizing multipart upload...";
 						const done = await postJson({
