@@ -2,7 +2,14 @@
 export const prerender = false; 
 
 
-import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
+import {
+  S3Client,
+  PutObjectCommand,
+  CreateMultipartUploadCommand,
+  UploadPartCommand,
+  CompleteMultipartUploadCommand,
+  AbortMultipartUploadCommand,
+} from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 
 const COOKIE_NAME = "andrew_upload_session";
@@ -47,17 +54,72 @@ if (Astro.request.method === "POST") {
 
       // Path format: base/expiry_folder/filename
       const uploadPath = `${BASE_FOLDER}/${expiry}/${fileName}`;
+      const bucket = import.meta.env.R2_BUCKET_NAME;
+      const publicDomain = import.meta.env.R2_PUBLIC_DOMAIN;
+
+      if (action === "multipart-init") {
+        const command = new CreateMultipartUploadCommand({
+          Bucket: bucket,
+          Key: uploadPath,
+          ContentType: fileType || "application/octet-stream",
+        });
+        const res = await s3.send(command);
+        return new Response(JSON.stringify({
+          uploadId: res.UploadId,
+          key: uploadPath,
+          publicDomain,
+        }));
+      }
+
+      if (action === "multipart-sign-part") {
+        const { uploadId, key, partNumber } = data;
+        const command = new UploadPartCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+          PartNumber: partNumber,
+        });
+        const url = await getSignedUrl(s3, command, { expiresIn: 3600 });
+        return new Response(JSON.stringify({ uploadUrl: url }));
+      }
+
+      if (action === "multipart-complete") {
+        const { uploadId, key, parts } = data;
+        const command = new CompleteMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+          MultipartUpload: { Parts: parts },
+        });
+        await s3.send(command);
+        return new Response(JSON.stringify({
+          success: true,
+          publicDomain,
+          finalPath: key,
+        }));
+      }
+
+      if (action === "multipart-abort") {
+        const { uploadId, key } = data;
+        const command = new AbortMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId: uploadId,
+        });
+        await s3.send(command);
+        return new Response(JSON.stringify({ success: true }));
+      }
 
       const command = new PutObjectCommand({
-        Bucket: import.meta.env.R2_BUCKET_NAME,
+        Bucket: bucket,
         Key: uploadPath,
-        ContentType: fileType,
+        ContentType: fileType || "application/octet-stream",
       });
 
-      const url = await getSignedUrl(s3, command, { expiresIn: 60 });
+      const url = await getSignedUrl(s3, command, { expiresIn: 3600 });
       return new Response(JSON.stringify({ 
         uploadUrl: url, 
-        publicDomain: import.meta.env.R2_PUBLIC_DOMAIN,
+        publicDomain,
         finalPath: uploadPath
       }));
     }
@@ -280,12 +342,15 @@ if (Astro.request.method === "POST") {
 				return `${value.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
 			}
 
-			function uploadWithProgress(url, file, onProgress) {
+			const MULTIPART_THRESHOLD = 100 * 1024 * 1024; // 100 MB
+			const PART_SIZE = 64 * 1024 * 1024; // 64 MB
+
+			function uploadWithProgress(url, body, contentType, onProgress) {
 				return new Promise((resolve, reject) => {
 					const xhr = new XMLHttpRequest();
 					xhr.open('PUT', url, true);
-					if (file.type) {
-						xhr.setRequestHeader('Content-Type', file.type);
+					if (contentType) {
+						xhr.setRequestHeader('Content-Type', contentType);
 					}
 
 					xhr.upload.addEventListener('progress', (e) => {
@@ -296,7 +361,7 @@ if (Astro.request.method === "POST") {
 
 					xhr.onload = () => {
 						if (xhr.status >= 200 && xhr.status < 300) {
-							resolve();
+							resolve(xhr);
 						} else {
 							reject(new Error(`Upload failed (HTTP ${xhr.status})`));
 						}
@@ -305,8 +370,25 @@ if (Astro.request.method === "POST") {
 					xhr.onerror = () => reject(new Error('Network error during upload'));
 					xhr.onabort = () => reject(new Error('Upload cancelled'));
 
-					xhr.send(file);
+					xhr.send(body);
 				});
+			}
+
+			async function postJson(payload) {
+				const res = await fetch('/', {
+					method: 'POST',
+					body: JSON.stringify(payload)
+				});
+				const data = await res.json();
+				if (!res.ok || data.error) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+				return data;
+			}
+
+			function updateProgressUI(loaded, total) {
+				const pct = Math.min(100, Math.round((loaded / total) * 100));
+				progressFill.style.width = `${pct}%`;
+				progressPercent.innerText = `${pct}%`;
+				progressBytes.innerText = `${formatBytes(loaded)} / ${formatBytes(total)}`;
 			}
 
 			function setUploadingState(isUploading) {
@@ -333,42 +415,97 @@ if (Astro.request.method === "POST") {
 				const file = fileInput.files[0];
 				if (!file) return alert("Select a file first");
 
+				const contentType = file.type || "application/octet-stream";
+
 				result.style.display = "none";
 				progressContainer.style.display = "block";
-				progressFill.style.width = "0%";
-				progressPercent.innerText = "0%";
-				progressBytes.innerText = `0 B / ${formatBytes(file.size)}`;
+				updateProgressUI(0, file.size);
 				status.innerText = "Requesting signed access...";
 				setUploadingState(true);
+
+				let multipartCtx = null;
 				
 				try {
-					const res = await fetch('/', {
-						method: 'POST',
-						body: JSON.stringify({
+					if (file.size >= MULTIPART_THRESHOLD) {
+						// MULTIPART UPLOAD (supports files > 5 GB)
+						const init = await postJson({
+							action: 'multipart-init',
 							fileName: file.name,
-							fileType: file.type,
+							fileType: contentType,
 							expiry: expirySelect.value
-						})
-					});
+						});
+						multipartCtx = { uploadId: init.uploadId, key: init.key };
 
-					const data = await res.json();
-					if (!res.ok || data.error) throw new Error(data.error || "Failed to get signed URL");
+						const totalParts = Math.ceil(file.size / PART_SIZE);
+						const parts = [];
+						let uploadedBytes = 0;
 
-					status.innerText = "Transmitting to R2 Edge...";
-					await uploadWithProgress(data.uploadUrl, file, (loaded, total) => {
-						const pct = Math.min(100, Math.round((loaded / total) * 100));
-						progressFill.style.width = `${pct}%`;
-						progressPercent.innerText = `${pct}%`;
-						progressBytes.innerText = `${formatBytes(loaded)} / ${formatBytes(total)}`;
-					});
+						for (let partNumber = 1; partNumber <= totalParts; partNumber++) {
+							const start = (partNumber - 1) * PART_SIZE;
+							const end = Math.min(start + PART_SIZE, file.size);
+							const chunk = file.slice(start, end);
 
-					progressFill.style.width = "100%";
-					progressPercent.innerText = "100%";
-					progressBytes.innerText = `${formatBytes(file.size)} / ${formatBytes(file.size)}`;
-					status.innerText = "";
-					result.style.display = "block";
-					linkDisplay.innerText = `https://${data.publicDomain}/${data.finalPath}`;
+							status.innerText = `Uploading part ${partNumber} of ${totalParts}...`;
+							const { uploadUrl } = await postJson({
+								action: 'multipart-sign-part',
+								uploadId: init.uploadId,
+								key: init.key,
+								partNumber
+							});
+
+							const xhr = await uploadWithProgress(uploadUrl, chunk, null, (loaded) => {
+								updateProgressUI(uploadedBytes + loaded, file.size);
+							});
+
+							const eTag = xhr.getResponseHeader('ETag');
+							if (!eTag) {
+								throw new Error('Missing ETag header from R2 (check bucket CORS exposeHeaders)');
+							}
+
+							parts.push({ PartNumber: partNumber, ETag: eTag });
+							uploadedBytes += chunk.size;
+							updateProgressUI(uploadedBytes, file.size);
+						}
+
+						status.innerText = "Finalizing multipart upload...";
+						const done = await postJson({
+							action: 'multipart-complete',
+							uploadId: init.uploadId,
+							key: init.key,
+							parts
+						});
+						multipartCtx = null;
+
+						updateProgressUI(file.size, file.size);
+						status.innerText = "";
+						result.style.display = "block";
+						linkDisplay.innerText = `https://${done.publicDomain}/${done.finalPath}`;
+					} else {
+						// SINGLE PUT UPLOAD (< 100 MB)
+						const data = await postJson({
+							fileName: file.name,
+							fileType: contentType,
+							expiry: expirySelect.value
+						});
+
+						status.innerText = "Transmitting to R2 Edge...";
+						await uploadWithProgress(data.uploadUrl, file, contentType, (loaded, total) => {
+							updateProgressUI(loaded, total);
+						});
+
+						updateProgressUI(file.size, file.size);
+						status.innerText = "";
+						result.style.display = "block";
+						linkDisplay.innerText = `https://${data.publicDomain}/${data.finalPath}`;
+					}
 				} catch (err) {
+					if (multipartCtx) {
+						postJson({
+							action: 'multipart-abort',
+							uploadId: multipartCtx.uploadId,
+							key: multipartCtx.key
+						}).catch(() => {});
+					}
 					progressContainer.style.display = "none";
 					status.innerText = "Error: " + err.message;
 				} finally {
